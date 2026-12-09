@@ -1,12 +1,36 @@
-use aes::Block;
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 use aes::cipher::{BlockEncrypt, KeyInit};
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 use aes::Aes128;
+use aes::{Aes256, Block};
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::aes_wasm_simd::SimdAes128;
+
+enum AesCipher {
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    Aes128(Aes128),
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    Aes128(SimdAes128),
+    Aes256(Aes256),
+}
+
+impl AesCipher {
+    #[inline(always)]
+    fn encrypt_block(&self, block: &mut Block) {
+        match self {
+            Self::Aes128(c) => c.encrypt_block(block),
+            Self::Aes256(c) => c.encrypt_block(block),
+        }
+    }
+
+    #[inline(always)]
+    fn encrypt_blocks(&self, blocks: &mut [Block]) {
+        match self {
+            Self::Aes128(c) => c.encrypt_blocks(blocks),
+            Self::Aes256(c) => c.encrypt_blocks(blocks),
+        }
+    }
+}
 
 /// AES-based pseudo-random bitstring generator.
 ///
@@ -14,19 +38,22 @@ use crate::aes_wasm_simd::SimdAes128;
 /// Bitstring β_d is the d-th chunk of N bits from this stream.
 /// β_d[i] is bit i of the d-th bitstring.
 pub struct BitstringGen {
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    cipher: Aes128,
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    cipher: SimdAes128,
+    cipher: AesCipher,
     n: u64,
 }
 
 impl BitstringGen {
     pub fn new(key: &[u8; 16], n: u64) -> Self {
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-        let cipher = Aes128::new(key.into());
+        let cipher = AesCipher::Aes128(Aes128::new(key.into()));
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        let cipher = SimdAes128::new(key);
+        let cipher = AesCipher::Aes128(SimdAes128::new(key));
+        Self { cipher, n }
+    }
+
+    /// Create an AES-256 bitstring generator for post-quantum 128-bit security.
+    pub fn new_256(key: &[u8; 32], n: u64) -> Self {
+        let cipher = AesCipher::Aes256(Aes256::new(key.into()));
         Self { cipher, n }
     }
 
@@ -571,5 +598,22 @@ mod tests {
         assert_eq!(bits[1], gen.get_bit(0, 1));
         assert_eq!(bits[2], gen.get_bit(0, 100));
         assert_eq!(bits[3], gen.get_bit(0, 500));
+    }
+
+    #[test]
+    fn test_aes256_bitstring_ops() {
+        let key_a = [0x42u8; 32];
+        let mut key_b = [0x42u8; 32];
+        key_b[31] ^= 1;
+        let gen_a = BitstringGen::new_256(&key_a, 512);
+        let gen_b = BitstringGen::new_256(&key_b, 512);
+
+        let block = gen_a.aes_block(0);
+        assert_eq!(gen_a.count_ones_range(0, 0, 128), block.count_ones() as u64);
+        assert_eq!(
+            gen_a.count_ones_range(0, 0, 512) + gen_a.count_zeros_range(0, 0, 512),
+            512
+        );
+        assert_ne!(gen_a.aes_block(0), gen_b.aes_block(0));
     }
 }

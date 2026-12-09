@@ -15,17 +15,8 @@ pub struct FastPrp {
 }
 
 impl FastPrp {
-    /// Create a new FastPRP instance.
-    ///
-    /// - `key`: 128-bit AES key
-    /// - `n`: domain size (elements are in {0, 1, ..., n-1})
-    pub fn new(key: &[u8; 16], n: u64) -> Self {
+    fn from_gen_with_stride(gen: BitstringGen, n: u64, stride: u64) -> Self {
         assert!(n >= 2, "domain size must be at least 2");
-
-        let gen = BitstringGen::new(key, n);
-
-        // Cache stride s = 2 * sqrt(N)
-        let stride = (2.0 * (n as f64).sqrt()).ceil() as u64;
         let stride = stride.max(2).min(n);
         let cache = CounterCache::new(&gen, stride);
 
@@ -45,25 +36,31 @@ impl FastPrp {
         }
     }
 
+    fn default_stride(n: u64) -> u64 {
+        (2.0 * (n as f64).sqrt()).ceil() as u64
+    }
+
+    /// Create a new FastPRP instance.
+    ///
+    /// - `key`: 128-bit AES key
+    /// - `n`: domain size (elements are in {0, 1, ..., n-1})
+    pub fn new(key: &[u8; 16], n: u64) -> Self {
+        Self::from_gen_with_stride(BitstringGen::new(key, n), n, Self::default_stride(n))
+    }
+
+    /// Create a new FastPRP instance keyed with AES-256 (post-quantum 128-bit security).
+    pub fn new_256(key: &[u8; 32], n: u64) -> Self {
+        Self::from_gen_with_stride(BitstringGen::new_256(key, n), n, Self::default_stride(n))
+    }
+
     /// Create with a custom cache stride.
     pub fn with_stride(key: &[u8; 16], n: u64, stride: u64) -> Self {
-        assert!(n >= 2, "domain size must be at least 2");
+        Self::from_gen_with_stride(BitstringGen::new(key, n), n, stride)
+    }
 
-        let gen = BitstringGen::new(key, n);
-        let stride = stride.max(2).min(n);
-        let cache = CounterCache::new(&gen, stride);
-        let max_depth = (16.0 * (n as f64).ln()).ceil() as u32;
-        let max_depth = max_depth.max(64);
-
-        let pcache = PartitionCache::new(&gen, n, cache.num_depths);
-
-        Self {
-            gen,
-            cache,
-            pcache,
-            n,
-            max_depth,
-        }
+    /// Create an AES-256 FastPRP instance with a custom cache stride.
+    pub fn with_stride_256(key: &[u8; 32], n: u64, stride: u64) -> Self {
+        Self::from_gen_with_stride(BitstringGen::new_256(key, n), n, stride)
     }
 
     /// Permute (encrypt): compute PRP(K, x).
@@ -492,8 +489,26 @@ impl FastPrp {
     /// Use this with caches obtained from `counter_cache()` / `partition_cache()`
     /// and reconstructed via `CounterCache::from_raw()` / `PartitionCache::from_raw()`.
     pub fn from_parts(key: &[u8; 16], n: u64, cache: CounterCache, pcache: PartitionCache) -> Self {
+        Self::from_parts_gen(BitstringGen::new(key, n), n, cache, pcache)
+    }
+
+    /// Reconstruct an AES-256 FastPrp from a 32-byte key, domain size, and pre-built caches.
+    pub fn from_parts_256(
+        key: &[u8; 32],
+        n: u64,
+        cache: CounterCache,
+        pcache: PartitionCache,
+    ) -> Self {
+        Self::from_parts_gen(BitstringGen::new_256(key, n), n, cache, pcache)
+    }
+
+    fn from_parts_gen(
+        gen: BitstringGen,
+        n: u64,
+        cache: CounterCache,
+        pcache: PartitionCache,
+    ) -> Self {
         assert!(n >= 2, "domain size must be at least 2");
-        let gen = BitstringGen::new(key, n);
         let max_depth = (16.0 * (n as f64).ln()).ceil() as u32;
         let max_depth = max_depth.max(64);
         Self { gen, cache, pcache, n, max_depth }
@@ -720,6 +735,42 @@ mod tests {
 
         for x in (0..n).step_by(100) {
             assert_eq!(batch[x as usize], prp.permute(x));
+        }
+    }
+
+    #[test]
+    fn test_aes256_bijection_batch_and_from_parts() {
+        let key1 = [0x3Au8; 32];
+        let mut key2 = [0x3Au8; 32];
+        key2[31] ^= 0x01;
+        let n = 300u64;
+
+        let prp1 = FastPrp::new_256(&key1, n);
+        let prp2 = FastPrp::new_256(&key2, n);
+
+        let batch1 = prp1.batch_permute();
+        let batch2 = prp2.batch_permute();
+        assert_ne!(batch1, batch2, "tail key byte must change AES-256 permutation");
+
+        let mut sorted = batch1.clone();
+        sorted.sort();
+        assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+
+        let cc = CounterCache::from_raw(
+            prp1.counter_cache().stride,
+            prp1.counter_cache().num_depths,
+            prp1.counter_cache().n,
+            prp1.counter_cache().raw_cache().clone(),
+        );
+        let pc = PartitionCache::from_raw(prp1.partition_cache().raw_depths().clone());
+        let restored = FastPrp::from_parts_256(&key1, n, cc, pc);
+
+        for x in 0..n {
+            let y = prp1.permute(x);
+            assert_eq!(y, batch1[x as usize]);
+            assert_eq!(restored.permute(x), y);
+            assert_eq!(prp1.unpermute(y), x);
+            assert_eq!(restored.unpermute(y), x);
         }
     }
 }
